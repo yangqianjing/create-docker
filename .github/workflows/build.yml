@@ -1,0 +1,69 @@
+name: Build Docker Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Build image
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --tag "$IMAGE:latest" \
+            --tag "$IMAGE:sha-$GITHUB_SHA" .
+
+      - name: Test HTTP service
+        run: |
+          docker run -d --name create-docker-smoke \
+            -p 127.0.0.1:18080:8000 "$IMAGE:latest"
+          curl --fail --silent --show-error \
+            --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 \
+            http://127.0.0.1:18080/health \
+            | python -c 'import json, sys; assert json.load(sys.stdin) == {"status": "ok"}'
+          curl --fail --silent --show-error http://127.0.0.1:18080/ \
+            | python -c 'import json, sys; assert json.load(sys.stdin) == {"message": "Hello from create-docker!"}'
+          STATUS=$(curl --silent --show-error --max-time 5 \
+            --output /tmp/create-docker-not-found.json --write-out '%{http_code}' \
+            http://127.0.0.1:18080/missing)
+          test "$STATUS" = 404
+          python -c 'import json; assert json.load(open("/tmp/create-docker-not-found.json")) == {"error": "not found"}'
+
+      - name: Publish to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:latest"
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          echo "Published: $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs create-docker-smoke || true
+
+      - name: Clean up test container
+        if: always()
+        run: docker rm -f create-docker-smoke || true
